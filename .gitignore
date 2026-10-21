@@ -1,0 +1,16 @@
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+
+# Keystore & Signing
+key.properties
+*.jks
+*.keystore
+
+# Environment variables
+.env
+.env.*

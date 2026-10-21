@@ -2,20 +2,35 @@
 
 [![Protocol](https://img.shields.io/badge/Protocol-WebSocket%20%2B%20REST-00897B)](https://github.com/enzomtpYT/pawsitive)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Status](https://img.shields.io/badge/Status-Specification%20%26%20Roadmap-orange)](https://github.com/enzomtpYT/pawsitive)
+[![Status](https://img.shields.io/badge/Status-Wear%20OS%20Client%20Ready-success)](https://github.com/enzomtpYT/pawsitive)
 
-**Pawsitive WatchApp** is the wearable companion client for the [Pawsitive](https://github.com/enzomtpYT/pawsitive) health ecosystem. It samples continuous biometrics (heart rate, RR intervals, SpO2, step count, and battery level) and streams live telemetry to the self-hosted Pawsitive Backend or batches samples when offline.
+**Pawsitive WatchApp** is the standalone Wear OS companion client (optimized for Wear OS Smartwatch and Wear OS 4.0/5.0+) for the [Pawsitive](https://github.com/enzomtpYT/pawsitive) health ecosystem. It samples continuous biometrics (heart rate and battery level), lets users configure sampling intervals (`Realtime`, `1s`, `2s`, `5s`, `10s`, `30s`, `60s`), runs reliably in the background via a health foreground service, and streams live telemetry directly to the Pawsitive Backend or buffers samples offline.
 
 ---
 
-## 1. Wire Specification & Protocol
+## 1. Key Capabilities
+
+- **Background Health Foreground Service (`FOREGROUND_SERVICE_TYPE_HEALTH`)**:
+  Uses Android Health Services (`MeasureClient`) + direct `Sensor.TYPE_HEART_RATE` PPG listener with a partial wake lock and ongoing status notification so measurements continue uninterrupted when the screen turns off.
+- **Configurable Measurement & Upload Cadence**:
+  Interactive Wear OS `ScalingLazyColumn` picker supporting:
+  - `Realtime` & `Every 1s`: Persistent low-latency WebSocket streaming (`ws(s)://.../api/v1/data/real_time`).
+  - `Every 2s`, `5s`, `10s`, `30s`, `60s`: Throttled HTTP REST ingestion (`POST /api/v1/data`).
+- **6-Digit Standalone Watch Pairing Handshake**:
+  Generate a 6-digit code directly on the watch screen and approve it in the Pawsitive WebUI (`Heart Rate` tab) to automatically provision the server URL and a scoped `paw_pat_...` Personal Access Token.
+- **Offline SQLite Queue (`TelemetryBufferDatabase`)**:
+  Buffers heart rate and battery samples locally during Wi-Fi / LTE drops and flushes them in chronological order upon reconnection.
+
+---
+
+## 2. Wire Specification & Protocol
 
 ### A. Real-Time Telemetry Streaming (WebSocket)
 
 Wearables establish an authenticated persistent WebSocket connection for sub-second live streaming to the web dashboard and time-series database.
 
 - **Endpoint**: `ws://<host>:<port>/api/v1/data/real_time?access_token=<token>` (or `wss://`)
-- **Authentication**: Bearer PAT (`paw_pat_...`) or JWT supplied via the `access_token` query parameter or `Authorization` handshake header. Required token scope: `data:write`.
+- **Authentication**: Bearer PAT (`paw_pat_...`) or JWT supplied via the `access_token` query parameter or `Authorization` handshake header. Required token scope: `data:heart_rate:write` / `telemetry:write`.
 
 #### Sample Frame Payload (Client $\rightarrow$ Server):
 ```json
@@ -23,9 +38,6 @@ Wearables establish an authenticated persistent WebSocket connection for sub-sec
   "type": "heart_rate",
   "data": {
     "heart_rate": 78,
-    "rr_intervals_ms": [780, 775, 792],
-    "steps": 4820,
-    "spo2": 98,
     "battery": 85
   },
   "measured_at": "2026-10-20T03:50:00Z"
@@ -43,9 +55,9 @@ Wearables establish an authenticated persistent WebSocket connection for sub-sec
 
 ---
 
-### B. Batch / HTTP REST Ingestion
+### B. Batch / Interval HTTP REST Ingestion
 
-When outside Bluetooth/Wi-Fi range or operating in low-power duty cycle mode, the watch accumulates samples locally in flash memory and pushes them in batches via HTTP POST.
+When operating in interval mode (`2s`..`60s`) or flushing offline queued readings, the watch pushes samples via HTTP POST.
 
 - **Endpoint**: `POST /api/v1/data`
 - **Headers**:
@@ -56,53 +68,45 @@ When outside Bluetooth/Wi-Fi range or operating in low-power duty cycle mode, th
 - **Request Body**:
 ```json
 {
+  "measured_at": 1729396335000,
   "data": {
     "heart_rate": 82,
-    "steps": 5120,
-    "spo2": 99,
-    "battery": 74
-  },
-  "measured_at": "2026-10-20T03:52:15Z"
-}
-```
-- **Response**: `201 Created` with stored telemetry ID and server timestamp.
-
----
-
-### C. Token Validation & Identity Check
-
-Before starting continuous streaming, the watch verifies its configured Personal Access Token or session credentials:
-
-- **Endpoint**: `GET /api/v1/token/validate`
-- **Headers**: `Authorization: Bearer paw_pat_<token>`
-- **Response**:
-```json
-{
-  "valid": true,
-  "user_id": "usr_94f8a3c2-1200",
-  "scopes": ["data:write", "data:read"]
+    "battery_level": {
+      "percent": 74
+    }
+  }
 }
 ```
 
-- **Query Latest Biometrics**: `GET /api/v1/data/heart_rate/latest`
+---
+
+### C. 6-Digit Watch Pairing Handshake
+
+1. **Watch Init**: `POST /api/v1/watch/pair/init` $\rightarrow$ `{"code": "482910", "expires_in": 600}`
+2. **User Approval (WebUI)**: `POST /api/v1/watch/pair/approve` with `{"code": "482910", "device_name": "Wear OS Smartwatch"}`
+3. **Watch Poll**: `GET /api/v1/watch/pair/poll/482910` $\rightarrow$ `{"status": "approved", "access_token": "paw_pat_...", "server_url": "https://..."}`
 
 ---
 
-## 2. Implementation Roadmap
+## 3. Implementation Roadmap
 
 | Milestone | Target Platform | Tech Stack | Status |
 |:---|:---|:---|:---:|
 | **M1: Wire & Protocol Specification** | Specification & FastAPI test suite | RFC 6455 WebSocket, OpenAPI REST | ✅ Completed |
-| **M2: Wear OS Client** | Android Wear OS 4.0+ (API 33+) | Kotlin, Android Health Services API, OkHttp WebSocket | 🟡 Planned |
+| **M2: Wear OS Client** | Android Wear OS 4.0+ (Wear OS Smartwatch) | Kotlin, Jetpack Compose for Wear OS, Health Services API, OkHttp | ✅ Completed |
 | **M3: watchOS Client** | Apple watchOS 10.0+ | Swift, HealthKit, URLSessionWebSocketTask | 🟡 Planned |
-| **M4: Offline Queue & Adaptive Rate** | Wear OS / watchOS | Room / SQLite with adaptive sampling (1 Hz active, 0.1 Hz resting) | 🟡 Planned |
+| **M4: Offline Queue & Adaptive Rate** | Wear OS | SQLite buffer + configurable cadence (`Realtime`..`60s`) | ✅ Completed |
 
 ---
 
-## 3. Contributing & Architecture Invariants
+## 4. Building & Installing on Wear OS Smartwatch
 
-- Wearable communication must respect token scoping: watch apps should only request `data:write` (or `data:read`) and must never be granted full account administrative or backup-import permissions.
-- Telemetry streams must never transmit identifiable location data or third-party telemetry.
-- All connections must support TLS (`wss://` / `https://`) in production environments.
+```bash
+# Run unit tests and assemble debug APK
+./gradlew testDebugUnitTest assembleDebug
+
+# Install over Wireless ADB to Wear OS Smartwatch
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
 
 *Part of the [Pawsitive](https://github.com/enzomtpYT/pawsitive) open health ecosystem.*
