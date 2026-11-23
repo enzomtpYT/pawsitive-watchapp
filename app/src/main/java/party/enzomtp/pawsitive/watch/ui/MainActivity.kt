@@ -2,21 +2,19 @@ package party.enzomtp.pawsitive.watch.ui
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -38,11 +36,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -83,17 +82,24 @@ class MainActivity : ComponentActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
-        val bodyGranted = grants[Manifest.permission.BODY_SENSORS] == true
-        if (bodyGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            backgroundSensorLauncher.launch(Manifest.permission.BODY_SENSORS_BACKGROUND)
+        val bodyGranted = grants[Manifest.permission.BODY_SENSORS] == true || hasBodySensorsPermission()
+        if (!bodyGranted) {
+            Toast.makeText(this, "Body sensors permission required", Toast.LENGTH_SHORT).show()
+            return@registerForActivityResult
         }
-        startTelemetryForegroundService()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasBackgroundSensorPermission()) {
+            backgroundSensorLauncher.launch(Manifest.permission.BODY_SENSORS_BACKGROUND)
+        } else {
+            startTelemetryForegroundService()
+        }
     }
 
     private val backgroundSensorLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
-        // Proceed with foreground service even if background sensor grant is deferred
+        if (hasBodySensorsPermission()) {
+            startTelemetryForegroundService()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -115,29 +121,64 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun hasBodySensorsPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.BODY_SENSORS
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun hasBackgroundSensorPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.BODY_SENSORS_BACKGROUND
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
     private fun requestPermissionsAndStart() {
-        val perms = mutableListOf(
-            Manifest.permission.BODY_SENSORS,
-            Manifest.permission.ACTIVITY_RECOGNITION,
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        val missingPerms = mutableListOf<String>()
+        if (!hasBodySensorsPermission()) {
+            missingPerms.add(Manifest.permission.BODY_SENSORS)
         }
-        permissionLauncher.launch(perms.toTypedArray())
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACTIVITY_RECOGNITION) != PackageManager.PERMISSION_GRANTED) {
+            missingPerms.add(Manifest.permission.ACTIVITY_RECOGNITION)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            missingPerms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        if (missingPerms.isNotEmpty()) {
+            permissionLauncher.launch(missingPerms.toTypedArray())
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasBackgroundSensorPermission()) {
+            backgroundSensorLauncher.launch(Manifest.permission.BODY_SENSORS_BACKGROUND)
+        } else {
+            startTelemetryForegroundService()
+        }
     }
 
     private fun startTelemetryForegroundService() {
         val intent = Intent(this, HealthTelemetryForegroundService::class.java).apply {
             action = HealthTelemetryForegroundService.ACTION_START
         }
-        ContextCompat.startForegroundService(this, intent)
+        try {
+            ContextCompat.startForegroundService(this, intent)
+        } catch (_: Exception) {
+            Toast.makeText(this, "Unable to start telemetry service", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun stopTelemetryForegroundService() {
         val intent = Intent(this, HealthTelemetryForegroundService::class.java).apply {
             action = HealthTelemetryForegroundService.ACTION_STOP
         }
-        startService(intent)
+        try {
+            startService(intent)
+        } catch (_: Exception) {
+            stopService(Intent(this, HealthTelemetryForegroundService::class.java))
+        }
     }
 
     private fun updateSamplingFrequency(freq: SamplingFrequency) {
@@ -148,7 +189,10 @@ class MainActivity : ComponentActivity() {
                 action = HealthTelemetryForegroundService.ACTION_UPDATE_FREQUENCY
                 putExtra(HealthTelemetryForegroundService.EXTRA_FREQUENCY_ID, freq.id)
             }
-            startService(intent)
+            try {
+                startService(intent)
+            } catch (_: Exception) {
+            }
         }
     }
 }
@@ -162,6 +206,10 @@ fun WatchRootApp(
     onFrequencyChanged: (SamplingFrequency) -> Unit,
 ) {
     var currentScreen by remember { mutableStateOf(WatchScreen.DASHBOARD) }
+
+    BackHandler(enabled = currentScreen != WatchScreen.DASHBOARD) {
+        currentScreen = WatchScreen.DASHBOARD
+    }
 
     when (currentScreen) {
         WatchScreen.DASHBOARD -> DashboardScreen(
@@ -203,208 +251,195 @@ fun DashboardScreen(
     val bufferedCount by TelemetryRuntimeState.bufferedCount.collectAsState()
     val apiToken by prefs.apiToken.collectAsState()
 
-    val listState = rememberScalingLazyListState()
+    val isPaired = apiToken.isNotBlank()
 
-    val infiniteTransition = rememberInfiniteTransition(label = "heartPulse")
-    val currentBpmVal = bpm ?: 0
-    val beatDurationMs = if (currentBpmVal in 40..220) {
-        (60_000 / currentBpmVal)
-    } else {
-        850
-    }
-    val heartScale by if (isRunning) {
-        infiniteTransition.animateFloat(
-            initialValue = 1.0f,
-            targetValue = 1.18f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(
-                    durationMillis = (beatDurationMs / 2).coerceIn(220, 550),
-                    easing = FastOutSlowInEasing
-                ),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "pulse"
-        )
-    } else {
-        remember { mutableStateOf(1.0f) }
+    val (statusText, dotColor) = when {
+        !isPaired -> "Not paired" to WatchColors.WarningAmber
+        !isRunning -> "Standby" to WatchColors.TextMuted
+        connState == TransportConnectionState.LIVE_WS -> "Live" to WatchColors.LiveGreen
+        connState == TransportConnectionState.LIVE_REST -> "Live" to WatchColors.LiveGreen
+        connState == TransportConnectionState.BUFFERING_OFFLINE -> "Queued ($bufferedCount)" to WatchColors.WarningAmber
+        else -> "Connecting" to WatchColors.TextSecondary
     }
 
-    val (statusLabel, statusColor, statusBg) = when {
-        apiToken.isBlank() -> Triple("UNPAIRED", Color(0xFFFBBF24), Color(0x33FBBF24))
-        !isRunning -> Triple("STANDBY", Color(0xFF94A3B8), Color(0x22FFFFFF))
-        connState == TransportConnectionState.LIVE_WS -> Triple("LIVE • WS", Color(0xFF34D399), Color(0x3310B981))
-        connState == TransportConnectionState.LIVE_REST -> Triple("LIVE • HTTP", Color(0xFF34D399), Color(0x3310B981))
-        connState == TransportConnectionState.BUFFERING_OFFLINE -> Triple("QUEUE ($bufferedCount)", Color(0xFFF59E0B), Color(0x33F59E0B))
-        else -> Triple("ACTIVE", Color(0xFF38BDF8), Color(0x330284C7))
+    val cadenceShort = when (freq) {
+        SamplingFrequency.REALTIME -> "RT"
+        else -> freq.id
+    }
+
+    val footerText = when {
+        !isPaired -> "Tap link to pair"
+        isRunning && freq.useWebSocket -> "WebSocket · ${freq.label}"
+        isRunning -> "HTTP · ${freq.label}"
+        else -> freq.label
     }
 
     Scaffold(
         timeText = { TimeText() },
-        positionIndicator = { PositionIndicator(scalingLazyListState = listState) }
     ) {
-        ScalingLazyColumn(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black),
-            state = listState,
-            autoCentering = AutoCenteringParams(itemIndex = 1),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .background(WatchColors.Background)
+                .padding(top = 26.dp, bottom = 14.dp, start = 14.dp, end = 14.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            // Status & Battery Pill
-            item {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.SpaceBetween,
+            ) {
+                // Subtle single-line status (no neon pill)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(statusBg)
-                        .padding(horizontal = 10.dp, vertical = 3.dp)
+                    modifier = Modifier.padding(top = 4.dp),
                 ) {
                     Box(
                         modifier = Modifier
                             .size(6.dp)
                             .clip(CircleShape)
-                            .background(statusColor)
+                            .background(dotColor)
                     )
-                    Spacer(modifier = Modifier.width(5.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = statusLabel,
-                        color = statusColor,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.5.sp
+                        text = statusText,
+                        color = WatchColors.TextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
                     )
                     if (battery != null) {
-                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "•",
-                            color = Color(0xFF64748B),
-                            fontSize = 10.sp
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "⚡ $battery%",
-                            color = Color(0xFFE2E8F0),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold
+                            text = " · $battery%",
+                            color = WatchColors.TextMuted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Normal,
                         )
                     }
                 }
-            }
 
-            // Main Metric Centerpiece (Centered on Circular Screen)
-            item {
+                // Centerpiece heart-rate readout (baseline-aligned, tabular numerals, zero 60fps animation)
+                val currentBpm = bpm
+                val hasReading = currentBpm != null && currentBpm > 0
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    HeartVectorIcon(
+                        tint = if (isRunning) WatchColors.HeartAccent else WatchColors.TextMuted,
+                        size = 20.dp,
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Row(
+                        verticalAlignment = Alignment.Bottom,
+                    ) {
+                        Text(
+                            text = if (hasReading) "$currentBpm" else "--",
+                            color = if (hasReading) WatchColors.TextPrimary else WatchColors.TextMuted,
+                            style = TextStyle(
+                                fontSize = 52.sp,
+                                fontWeight = FontWeight.Medium,
+                                lineHeight = 52.sp,
+                                fontFeatureSettings = "tnum",
+                            ),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "bpm",
+                            color = WatchColors.TextMuted,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Normal,
+                            modifier = Modifier.padding(bottom = 8.dp),
+                        )
+                    }
+                }
+
+                // Bottom ergonomic 3-button control dock (fits round bezel naturally)
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                    modifier = Modifier.padding(vertical = 2.dp)
                 ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        // Left: Sampling interval
+                        Button(
+                            onClick = onOpenFrequencyPicker,
+                            modifier = Modifier.size(44.dp),
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(
+                                backgroundColor = WatchColors.Surface,
+                                contentColor = WatchColors.TextPrimary,
+                            ),
+                        ) {
+                            Text(
+                                text = cadenceShort,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = WatchColors.TextPrimary,
+                            )
+                        }
+
+                        // Center: Primary Start / Stop toggle
+                        Button(
+                            onClick = {
+                                if (isRunning) onStopRequested() else onStartRequested()
+                            },
+                            modifier = Modifier.size(54.dp),
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(
+                                backgroundColor = if (isRunning) {
+                                    WatchColors.ActionStopBg
+                                } else {
+                                    WatchColors.ActionPrimaryBg
+                                },
+                                contentColor = if (isRunning) {
+                                    WatchColors.ActionStopContent
+                                } else {
+                                    WatchColors.ActionPrimaryContent
+                                },
+                            ),
+                        ) {
+                            if (isRunning) {
+                                StopVectorIcon(
+                                    tint = WatchColors.ActionStopContent,
+                                    size = 20.dp,
+                                )
+                            } else {
+                                PlayVectorIcon(
+                                    tint = WatchColors.ActionPrimaryContent,
+                                    size = 22.dp,
+                                )
+                            }
+                        }
+
+                        // Right: Server pairing
+                        Button(
+                            onClick = onOpenPairing,
+                            modifier = Modifier.size(44.dp),
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(
+                                backgroundColor = WatchColors.Surface,
+                                contentColor = if (isPaired) WatchColors.LiveGreen else WatchColors.WarningAmber,
+                            ),
+                        ) {
+                            LinkVectorIcon(
+                                tint = if (isPaired) WatchColors.TextPrimary else WatchColors.WarningAmber,
+                                size = 18.dp,
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
                     Text(
-                        text = "❤️",
-                        fontSize = 26.sp,
-                        modifier = Modifier.scale(heartScale)
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = if (bpm != null && bpm!! > 0) "${bpm}" else "--",
-                        color = if (bpm != null && bpm!! > 0) Color.White else Color(0xFF94A3B8),
-                        fontSize = 44.sp,
-                        fontWeight = FontWeight.Black,
-                        textAlign = TextAlign.Center,
-                        lineHeight = 44.sp
-                    )
-                    Text(
-                        text = "BEATS / MIN",
-                        color = Color(0xFF64748B),
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.sp
+                        text = footerText,
+                        color = WatchColors.TextMuted,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-            }
-
-            // Start / Stop Action Button
-            item {
-                Button(
-                    onClick = {
-                        if (isRunning) onStopRequested() else onStartRequested()
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth(0.82f)
-                        .height(42.dp),
-                    shape = RoundedCornerShape(21.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        backgroundColor = if (isRunning) Color(0xFFEF4444) else Color(0xFF059669)
-                    )
-                ) {
-                    Text(
-                        text = if (isRunning) "■  STOP STREAM" else "▶  START STREAM",
-                        color = Color.White,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontSize = 12.sp,
-                        letterSpacing = 0.5.sp
-                    )
-                }
-            }
-
-            // Cadence Chip
-            item {
-                Chip(
-                    onClick = onOpenFrequencyPicker,
-                    modifier = Modifier.fillMaxWidth(0.88f),
-                    label = {
-                        Text(
-                            text = "Cadence: ${freq.label}",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    },
-                    secondaryLabel = {
-                        Text(
-                            text = if (freq.useWebSocket) "Real-Time WebSocket" else "HTTP Batch Interval",
-                            fontSize = 10.sp,
-                            color = Color(0xFF94A3B8)
-                        )
-                    },
-                    colors = ChipDefaults.secondaryChipColors(
-                        backgroundColor = Color(0xFF1E293B)
-                    )
-                )
-            }
-
-            // Pairing Chip
-            item {
-                Chip(
-                    onClick = onOpenPairing,
-                    modifier = Modifier.fillMaxWidth(0.88f),
-                    label = {
-                        Text(
-                            text = if (apiToken.isNotBlank()) "Server Linked" else "Pair Watch",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    },
-                    secondaryLabel = {
-                        val host = prefs.getServerUrl()
-                            .removePrefix("https://")
-                            .removePrefix("http://")
-                            .trimEnd('/')
-                        Text(
-                            text = if (apiToken.isNotBlank()) host else "Tap to pair 6-digit code",
-                            fontSize = 10.sp,
-                            color = if (apiToken.isNotBlank()) Color(0xFF34D399) else Color(0xFFFBBF24)
-                        )
-                    },
-                    colors = ChipDefaults.secondaryChipColors(
-                        backgroundColor = Color(0xFF1E293B)
-                    )
-                )
-            }
-
-            // Bottom clearance for round screen
-            item {
-                Spacer(modifier = Modifier.height(18.dp))
             }
         }
     }
@@ -425,71 +460,80 @@ fun FrequencyPickerScreen(
         ScalingLazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black),
+                .background(WatchColors.Background),
             state = listState,
+            contentPadding = PaddingValues(top = 28.dp, bottom = 28.dp, start = 10.dp, end = 10.dp),
             autoCentering = AutoCenteringParams(itemIndex = 1),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             item {
                 Text(
-                    text = "Sampling Cadence",
-                    color = Color.White,
+                    text = "Update rate",
+                    color = WatchColors.TextSecondary,
                     fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(bottom = 4.dp)
                 )
             }
 
-            items(SamplingFrequency.entries) { freq ->
+            items(SamplingFrequency.entries, key = { it.id }) { freq ->
                 val isSelected = freq == selected
                 Chip(
                     onClick = { onSelect(freq) },
-                    modifier = Modifier.fillMaxWidth(0.88f),
+                    modifier = Modifier.fillMaxWidth(0.92f),
                     label = {
                         Text(
-                            text = if (isSelected) "✓  ${freq.label}" else freq.label,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                            fontSize = 13.sp
+                            text = freq.label,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            fontSize = 13.sp,
+                            color = if (isSelected) WatchColors.ActionPrimaryContent else WatchColors.TextPrimary,
                         )
                     },
                     secondaryLabel = {
                         Text(
-                            text = if (freq.useWebSocket) "Real-time WebSocket (1s)" else "Battery-saving HTTP (${freq.intervalMs / 1000}s)",
-                            fontSize = 9.sp,
-                            color = if (isSelected) Color(0xFFCCFBF1) else Color(0xFF94A3B8)
+                            text = if (freq.useWebSocket) "WebSocket" else "HTTP",
+                            fontSize = 10.sp,
+                            color = if (isSelected) Color(0xFF4B5563) else WatchColors.TextSecondary,
                         )
                     },
+                    icon = if (isSelected) {
+                        {
+                            CheckVectorIcon(
+                                tint = WatchColors.ActionPrimaryContent,
+                                size = 15.dp,
+                            )
+                        }
+                    } else null,
                     colors = if (isSelected) {
                         ChipDefaults.primaryChipColors(
-                            backgroundColor = Color(0xFF0D9488),
-                            contentColor = Color.White
+                            backgroundColor = WatchColors.ActionPrimaryBg,
+                            contentColor = WatchColors.ActionPrimaryContent,
                         )
                     } else {
                         ChipDefaults.secondaryChipColors(
-                            backgroundColor = Color(0xFF1E293B)
+                            backgroundColor = WatchColors.Surface,
+                            contentColor = WatchColors.TextPrimary,
                         )
                     }
                 )
             }
 
             item {
+                Spacer(modifier = Modifier.height(4.dp))
                 Button(
                     onClick = onBack,
                     modifier = Modifier
-                        .fillMaxWidth(0.6f)
-                        .height(36.dp),
-                    shape = RoundedCornerShape(18.dp),
+                        .fillMaxWidth(0.55f)
+                        .height(34.dp),
+                    shape = RoundedCornerShape(17.dp),
                     colors = ButtonDefaults.secondaryButtonColors(
-                        backgroundColor = Color(0xFF334155)
+                        backgroundColor = WatchColors.SurfaceElevated,
+                        contentColor = WatchColors.TextPrimary,
                     )
                 ) {
-                    Text("Back", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Back", fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
-            }
-
-            item {
-                Spacer(modifier = Modifier.height(14.dp))
             }
         }
     }
@@ -503,9 +547,19 @@ fun PairingScreen(
 ) {
     val scope = rememberCoroutineScope()
     val listState = rememberScalingLazyListState()
+    val serverUrl by prefs.serverUrl.collectAsState()
+    val apiToken by prefs.apiToken.collectAsState()
 
     var pairCode by remember { mutableStateOf<String?>(null) }
-    var statusMsg by remember { mutableStateOf("Tap 'Generate Code' to link with web app") }
+    var statusMsg by remember {
+        mutableStateOf(
+            if (apiToken.isNotBlank()) {
+                serverUrl.removePrefix("https://").removePrefix("http://").trimEnd('/')
+            } else {
+                "Get a 6-digit code to link"
+            }
+        )
+    }
     var polling by remember { mutableStateOf(false) }
 
     LaunchedEffect(pairCode, polling) {
@@ -520,11 +574,11 @@ fun PairingScreen(
                         prefs.setServerUrl(result.serverUrl)
                     }
                     polling = false
-                    statusMsg = "Paired successfully!"
+                    statusMsg = "Paired"
                     break
                 } else if (result.expired) {
                     polling = false
-                    statusMsg = "Code expired. Generate again."
+                    statusMsg = "Code expired"
                     break
                 }
             }
@@ -538,41 +592,44 @@ fun PairingScreen(
         ScalingLazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black),
+                .background(WatchColors.Background),
             state = listState,
+            contentPadding = PaddingValues(top = 28.dp, bottom = 28.dp, start = 12.dp, end = 12.dp),
             autoCentering = AutoCenteringParams(itemIndex = 1),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             item {
                 Text(
-                    text = "Pair Watch",
-                    color = Color.White,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(top = 4.dp)
+                    text = if (apiToken.isNotBlank()) "Server" else "Pair watch",
+                    color = WatchColors.TextSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
                 )
             }
 
             item {
                 val formattedCode = pairCode?.let {
-                    if (it.length == 6) "${it.substring(0, 3)}  ${it.substring(3, 6)}" else it
-                } ?: "---  ---"
+                    if (it.length == 6) "${it.substring(0, 3)} ${it.substring(3, 6)}" else it
+                } ?: "··· ···"
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .fillMaxWidth(0.85f)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xFF1E293B))
+                        .fillMaxWidth(0.86f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(WatchColors.Surface)
                         .padding(vertical = 10.dp)
                 ) {
                     Text(
                         text = formattedCode,
-                        color = Color(0xFF34D399),
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontFamily = FontFamily.Monospace,
-                        textAlign = TextAlign.Center
+                        color = if (pairCode != null) WatchColors.TextPrimary else WatchColors.TextMuted,
+                        style = TextStyle(
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            letterSpacing = 2.sp,
+                        ),
+                        textAlign = TextAlign.Center,
                     )
                 }
             }
@@ -580,10 +637,12 @@ fun PairingScreen(
             item {
                 Text(
                     text = statusMsg,
-                    color = Color(0xFF94A3B8),
-                    fontSize = 10.sp,
+                    color = if (statusMsg == "Paired") WatchColors.LiveGreen else WatchColors.TextSecondary,
+                    fontSize = 11.sp,
                     textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 16.dp)
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 10.dp)
                 )
             }
 
@@ -591,15 +650,15 @@ fun PairingScreen(
                 Button(
                     onClick = {
                         scope.launch {
-                            statusMsg = "Requesting code..."
+                            statusMsg = "Requesting..."
                             val newCode = networkClient.requestPairingCode(prefs.getServerUrl())
                             if (newCode != null) {
                                 pairCode = newCode
                                 polling = true
-                                statusMsg = "Enter code in WebUI > Heart Rate tab"
+                                statusMsg = "Enter in web dashboard"
                             } else {
                                 polling = false
-                                statusMsg = "Cannot reach server"
+                                statusMsg = "Server unreachable"
                             }
                         }
                     },
@@ -607,12 +666,15 @@ fun PairingScreen(
                         .fillMaxWidth(0.82f)
                         .height(38.dp),
                     shape = RoundedCornerShape(19.dp),
-                    colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF0D9488))
+                    colors = ButtonDefaults.buttonColors(
+                        backgroundColor = WatchColors.ActionPrimaryBg,
+                        contentColor = WatchColors.ActionPrimaryContent,
+                    )
                 ) {
                     Text(
-                        text = if (pairCode == null) "Generate Code" else "New Code",
+                        text = if (pairCode == null) "Get code" else "New code",
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.SemiBold,
                     )
                 }
             }
@@ -624,19 +686,16 @@ fun PairingScreen(
                         onBack()
                     },
                     modifier = Modifier
-                        .fillMaxWidth(0.6f)
+                        .fillMaxWidth(0.55f)
                         .height(34.dp),
                     shape = RoundedCornerShape(17.dp),
                     colors = ButtonDefaults.secondaryButtonColors(
-                        backgroundColor = Color(0xFF334155)
+                        backgroundColor = WatchColors.SurfaceElevated,
+                        contentColor = WatchColors.TextPrimary,
                     )
                 ) {
-                    Text("Done", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Done", fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
-            }
-
-            item {
-                Spacer(modifier = Modifier.height(14.dp))
             }
         }
     }

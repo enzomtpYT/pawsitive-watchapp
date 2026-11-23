@@ -18,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -51,9 +52,19 @@ class HealthTelemetryForegroundService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var tickerJob: Job? = null
+    private var dispatchJob: Job? = null
+
+    private val dispatchLock = Any()
+    private val sampleChannel = Channel<TelemetryPoint>(capacity = Channel.CONFLATED)
 
     @Volatile
     private var lastDispatchedMs: Long = 0L
+
+    @Volatile
+    private var lastNotificationUpdateMs: Long = 0L
+
+    @Volatile
+    private var isInForeground: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -68,7 +79,16 @@ class HealthTelemetryForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            // System attempted to recreate a killed sticky service in the background.
+            // On Android 12+ (API 31+), calling startForeground() here is often blocked by OS
+            // restrictions (ForegroundServiceStartNotAllowedException). Attempt safely and stop
+            // gracefully if disallowed instead of crashing the process.
+            val started = startTelemetryService()
+            return if (started) START_STICKY else START_NOT_STICKY
+        }
+
+        when (intent.action) {
             ACTION_STOP -> {
                 stopTelemetryService()
                 return START_NOT_STICKY
@@ -78,35 +98,52 @@ class HealthTelemetryForegroundService : Service() {
                 val freq = SamplingFrequency.fromId(freqId)
                 prefs.setSamplingFrequency(freq)
                 TelemetryRuntimeState.updateFrequency(freq)
-                reconfigureTransportForFrequency(freq)
-                updateNotification()
-                return START_STICKY
+                if (TelemetryRuntimeState.isRunning.value && isInForeground) {
+                    reconfigureTransportForFrequency(freq)
+                    updateNotification(force = true)
+                    return START_STICKY
+                }
+                if (!isInForeground) {
+                    stopSelf(startId)
+                }
+                return START_NOT_STICKY
             }
             else -> {
-                startTelemetryService()
-                return START_STICKY
+                val started = startTelemetryService()
+                return if (started) START_STICKY else START_NOT_STICKY
             }
         }
     }
 
-    private fun startTelemetryService() {
+    private fun startTelemetryService(): Boolean {
         val initialFreq = prefs.getSamplingFrequency()
         TelemetryRuntimeState.updateFrequency(initialFreq)
-        TelemetryRuntimeState.setRunning(true)
         TelemetryRuntimeState.updateBufferedCount(bufferDb.countPending())
 
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_HEALTH
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_HEALTH
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            isInForeground = true
+            lastNotificationUpdateMs = System.currentTimeMillis()
+        } catch (_: Exception) {
+            // Guards against ForegroundServiceStartNotAllowedException (API 31+) and
+            // SecurityException (missing BODY_SENSORS / ACTIVITY_RECOGNITION on API 34+).
+            isInForeground = false
+            TelemetryRuntimeState.setRunning(false)
+            stopSelf()
+            return false
         }
 
+        TelemetryRuntimeState.setRunning(true)
         acquireWakeLock()
         batteryMonitor.start()
         TelemetryRuntimeState.updateBattery(batteryMonitor.readImmediateBatteryPercent())
@@ -117,11 +154,18 @@ class HealthTelemetryForegroundService : Service() {
             hrSensorManager.start()
         }
 
+        if (dispatchJob?.isActive != true) {
+            dispatchJob = serviceScope.launch {
+                runSampleDispatchLoop()
+            }
+        }
+
         if (tickerJob?.isActive != true) {
             tickerJob = serviceScope.launch {
                 runPeriodicMaintenanceLoop()
             }
         }
+        return true
     }
 
     private fun reconfigureTransportForFrequency(freq: SamplingFrequency) {
@@ -147,20 +191,30 @@ class HealthTelemetryForegroundService : Service() {
         val now = System.currentTimeMillis()
         val freq = prefs.getSamplingFrequency()
 
-        if (!shouldDispatchSample(now, lastDispatchedMs, freq)) {
-            return
+        val shouldSend = synchronized(dispatchLock) {
+            if (!shouldDispatchSample(now, lastDispatchedMs, freq)) {
+                false
+            } else {
+                lastDispatchedMs = now
+                true
+            }
         }
-        lastDispatchedMs = now
+        if (!shouldSend) return
 
         val point = TelemetryPoint(
             heartRate = bpm,
             batteryPercent = battery,
             measuredAtMs = now,
         )
+        sampleChannel.trySend(point)
+    }
 
-        serviceScope.launch {
+    private suspend fun runSampleDispatchLoop() {
+        for (point in sampleChannel) {
+            if (!TelemetryRuntimeState.isRunning.value) continue
+            val freq = prefs.getSamplingFrequency()
             dispatchOrBuffer(point, freq)
-            updateNotification()
+            updateNotification(force = false)
         }
     }
 
@@ -175,8 +229,13 @@ class HealthTelemetryForegroundService : Service() {
         }
 
         if (freq.useWebSocket) {
-            if (!networkClient.isWebSocketOpen) {
-                networkClient.connectWebSocket(serverUrl, token)
+            if (!networkClient.isWebSocketOpen && !networkClient.isWebSocketConnecting) {
+                networkClient.connectWebSocket(serverUrl, token) { connected ->
+                    TelemetryRuntimeState.updateConnectionState(
+                        if (connected) TransportConnectionState.LIVE_WS
+                        else TransportConnectionState.BUFFERING_OFFLINE
+                    )
+                }
             }
             val sentWs = networkClient.sendWebSocketFrame(point)
             if (sentWs) {
@@ -191,7 +250,7 @@ class HealthTelemetryForegroundService : Service() {
         if (sentRest) {
             TelemetryRuntimeState.markSent(point.measuredAtMs)
             TelemetryRuntimeState.updateConnectionState(
-                if (freq.useWebSocket) TransportConnectionState.LIVE_WS
+                if (freq.useWebSocket && networkClient.isWebSocketOpen) TransportConnectionState.LIVE_WS
                 else TransportConnectionState.LIVE_REST
             )
             flushOfflineBuffer(serverUrl, token)
@@ -213,8 +272,13 @@ class HealthTelemetryForegroundService : Service() {
             val token = prefs.getApiToken()
             if (token.isNotBlank() && serverUrl.isNotBlank()) {
                 val freq = prefs.getSamplingFrequency()
-                if (freq.useWebSocket && !networkClient.isWebSocketOpen) {
-                    networkClient.connectWebSocket(serverUrl, token)
+                if (freq.useWebSocket && !networkClient.isWebSocketOpen && !networkClient.isWebSocketConnecting) {
+                    networkClient.connectWebSocket(serverUrl, token) { connected ->
+                        TelemetryRuntimeState.updateConnectionState(
+                            if (connected) TransportConnectionState.LIVE_WS
+                            else TransportConnectionState.BUFFERING_OFFLINE
+                        )
+                    }
                 }
                 flushOfflineBuffer(serverUrl, token)
             }
@@ -245,15 +309,18 @@ class HealthTelemetryForegroundService : Service() {
     }
 
     private fun stopTelemetryService() {
+        isInForeground = false
         TelemetryRuntimeState.setRunning(false)
         tickerJob?.cancel()
+        dispatchJob?.cancel()
         networkClient.disconnectWebSocket()
         batteryMonitor.stop()
-        serviceScope.launch {
-            hrSensorManager.stop()
-        }
+        hrSensorManager.stopSync()
         releaseWakeLock()
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
         stopSelf()
     }
 
@@ -322,13 +389,25 @@ class HealthTelemetryForegroundService : Service() {
             .build()
     }
 
-    private fun updateNotification() {
-        if (!TelemetryRuntimeState.isRunning.value) return
+    private fun updateNotification(force: Boolean = false) {
+        if (!TelemetryRuntimeState.isRunning.value || !isInForeground) return
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastNotificationUpdateMs) < NOTIFICATION_UPDATE_INTERVAL_MS) {
+            return
+        }
+        lastNotificationUpdateMs = now
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        manager.notify(NOTIFICATION_ID, buildNotification())
+        try {
+            manager.notify(NOTIFICATION_ID, buildNotification())
+        } catch (_: SecurityException) {
+        }
     }
 
     override fun onDestroy() {
+        isInForeground = false
+        TelemetryRuntimeState.setRunning(false)
+        sampleChannel.close()
+        hrSensorManager.stopSync()
         releaseWakeLock()
         batteryMonitor.stop()
         networkClient.disconnectWebSocket()
@@ -341,6 +420,7 @@ class HealthTelemetryForegroundService : Service() {
     companion object {
         private const val CHANNEL_ID = "pawsitive_hr_telemetry_channel"
         private const val NOTIFICATION_ID = 4201
+        private const val NOTIFICATION_UPDATE_INTERVAL_MS = 15_000L
 
         const val ACTION_START = "party.enzomtp.pawsitive.watch.ACTION_START"
         const val ACTION_STOP = "party.enzomtp.pawsitive.watch.ACTION_STOP"

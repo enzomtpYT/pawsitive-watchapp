@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,7 +34,12 @@ class BatteryMonitor(context: Context) {
     fun start() {
         if (registered) return
         val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-        val sticky = appContext.registerReceiver(receiver, filter)
+        val sticky = ContextCompat.registerReceiver(
+            appContext,
+            receiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
         if (sticky != null) {
             extractPercentage(sticky)?.let { _batteryPercent.value = it }
         }

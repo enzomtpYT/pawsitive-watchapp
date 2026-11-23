@@ -26,70 +26,126 @@ class TelemetryNetworkClient(
     private val httpClient: OkHttpClient = defaultOkHttpClient(),
 ) {
 
+    private val wsLock = Any()
     private var activeWebSocket: WebSocket? = null
     private var activeWsUrl: String? = null
+    private var lastConnectAttemptMs: Long = 0L
 
     @Volatile
     var isWebSocketOpen: Boolean = false
         private set
 
+    @Volatile
+    var isWebSocketConnecting: Boolean = false
+        private set
+
     fun connectWebSocket(
         serverBaseUrl: String,
         apiToken: String,
+        forceReconnect: Boolean = false,
         onStateChanged: (Boolean) -> Unit = {},
     ) {
         if (apiToken.isBlank() || serverBaseUrl.isBlank()) return
         val wsUrl = buildWebSocketUrl(serverBaseUrl, apiToken)
-        if (isWebSocketOpen && activeWsUrl == wsUrl && activeWebSocket != null) {
-            return
-        }
-        disconnectWebSocket()
-
-        val request = Request.Builder()
-            .url(wsUrl)
-            .header("Authorization", "Bearer $apiToken")
-            .build()
-
-        activeWsUrl = wsUrl
-        activeWebSocket = httpClient.newWebSocket(
-            request,
-            object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    isWebSocketOpen = true
-                    onStateChanged(true)
-                }
-
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    isWebSocketOpen = false
-                    onStateChanged(false)
-                }
-
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    isWebSocketOpen = false
-                    onStateChanged(false)
-                }
+        synchronized(wsLock) {
+            if (!forceReconnect && activeWsUrl == wsUrl && activeWebSocket != null && (isWebSocketOpen || isWebSocketConnecting)) {
+                return
             }
-        )
+            val now = System.currentTimeMillis()
+            if (!forceReconnect && (now - lastConnectAttemptMs) < MIN_RECONNECT_INTERVAL_MS) {
+                return
+            }
+            lastConnectAttemptMs = now
+            closeActiveSocketLocked()
+
+            val request = Request.Builder()
+                .url(wsUrl)
+                .header("Authorization", "Bearer $apiToken")
+                .build()
+
+            activeWsUrl = wsUrl
+            isWebSocketConnecting = true
+            isWebSocketOpen = false
+            activeWebSocket = httpClient.newWebSocket(
+                request,
+                object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        val isCurrent = synchronized(wsLock) {
+                            if (webSocket !== activeWebSocket) return
+                            isWebSocketConnecting = false
+                            isWebSocketOpen = true
+                            true
+                        }
+                        if (isCurrent) {
+                            onStateChanged(true)
+                        }
+                    }
+
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        val isCurrent = synchronized(wsLock) {
+                            if (webSocket !== activeWebSocket) return
+                            isWebSocketConnecting = false
+                            isWebSocketOpen = false
+                            activeWebSocket = null
+                            true
+                        }
+                        if (isCurrent) {
+                            onStateChanged(false)
+                        }
+                    }
+
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        val isCurrent = synchronized(wsLock) {
+                            if (webSocket !== activeWebSocket) return
+                            isWebSocketConnecting = false
+                            isWebSocketOpen = false
+                            activeWebSocket = null
+                            true
+                        }
+                        if (isCurrent) {
+                            onStateChanged(false)
+                        }
+                    }
+                }
+            )
+        }
     }
 
     fun disconnectWebSocket() {
-        try {
-            activeWebSocket?.close(1000, "Client closing")
-        } catch (_: Exception) {
+        synchronized(wsLock) {
+            closeActiveSocketLocked()
         }
+    }
+
+    private fun closeActiveSocketLocked() {
+        val oldSocket = activeWebSocket
         activeWebSocket = null
         activeWsUrl = null
         isWebSocketOpen = false
+        isWebSocketConnecting = false
+        if (oldSocket != null) {
+            try {
+                oldSocket.close(1000, "Client closing")
+            } catch (_: Exception) {
+            }
+        }
     }
 
     fun sendWebSocketFrame(point: TelemetryPoint): Boolean {
-        val ws = activeWebSocket ?: return false
-        if (!isWebSocketOpen) return false
+        val ws = synchronized(wsLock) {
+            if (!isWebSocketOpen) return false
+            activeWebSocket
+        } ?: return false
         val json = buildWebSocketFrameJson(point)
         return try {
             ws.send(json)
         } catch (_: Exception) {
-            isWebSocketOpen = false
+            synchronized(wsLock) {
+                if (activeWebSocket === ws) {
+                    isWebSocketOpen = false
+                    isWebSocketConnecting = false
+                }
+            }
             false
         }
     }
@@ -208,6 +264,7 @@ class TelemetryNetworkClient(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private const val MIN_RECONNECT_INTERVAL_MS = 3_000L
 
         fun defaultOkHttpClient(): OkHttpClient {
             return OkHttpClient.Builder()

@@ -87,26 +87,46 @@ class HeartRateSensorManager(
             try {
                 measureClient.registerMeasureCallback(DataType.HEART_RATE_BPM, measureCallback)
                 healthCallbackRegistered = true
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
     }
 
     suspend fun stop() {
+        stopHardwareSensor()
+
+        if (healthCallbackRegistered) {
+            try {
+                measureClient.unregisterMeasureCallbackAsync(DataType.HEART_RATE_BPM, measureCallback).await()
+            } catch (_: Throwable) {
+            }
+            healthCallbackRegistered = false
+        }
+    }
+
+    /**
+     * Non-suspending teardown for Service.onDestroy() so callbacks are never leaked even after
+     * the service coroutine scope is cancelled.
+     */
+    fun stopSync() {
+        stopHardwareSensor()
+
+        if (healthCallbackRegistered) {
+            try {
+                measureClient.unregisterMeasureCallbackAsync(DataType.HEART_RATE_BPM, measureCallback)
+            } catch (_: Throwable) {
+            }
+            healthCallbackRegistered = false
+        }
+    }
+
+    private fun stopHardwareSensor() {
         if (hardwareSensorRegistered) {
             try {
                 sensorManager?.unregisterListener(hardwareSensorListener)
             } catch (_: Exception) {
             }
             hardwareSensorRegistered = false
-        }
-
-        if (healthCallbackRegistered) {
-            try {
-                measureClient.unregisterMeasureCallbackAsync(DataType.HEART_RATE_BPM, measureCallback).await()
-            } catch (_: Exception) {
-            }
-            healthCallbackRegistered = false
         }
     }
 }
