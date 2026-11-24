@@ -13,6 +13,16 @@ import party.enzomtp.pawsitive.watch.model.TelemetryPoint
 class TelemetryBufferDatabase(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
 
+    private var insertsSinceTrim = 0
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        try {
+            db.enableWriteAheadLogging()
+        } catch (_: Exception) {
+        }
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """
@@ -24,36 +34,51 @@ class TelemetryBufferDatabase(context: Context) :
             )
             """.trimIndent()
         )
+        db.execSQL("CREATE INDEX IF NOT EXISTS $IDX_MEASURED_AT ON $TABLE_BUFFER(measured_at_ms)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS $TABLE_BUFFER")
-        onCreate(db)
+        if (oldVersion < 2) {
+            db.execSQL("CREATE INDEX IF NOT EXISTS $IDX_MEASURED_AT ON $TABLE_BUFFER(measured_at_ms)")
+        }
     }
 
     @Synchronized
-    fun enqueue(point: TelemetryPoint) {
+    fun enqueue(point: TelemetryPoint): Int {
         val db = writableDatabase
-        val values = ContentValues().apply {
-            put("heart_rate", point.heartRate)
-            if (point.batteryPercent != null) {
-                put("battery_percent", point.batteryPercent)
-            } else {
-                putNull("battery_percent")
+        db.beginTransactionNonExclusive()
+        try {
+            val values = ContentValues(3).apply {
+                put("heart_rate", point.heartRate)
+                if (point.batteryPercent != null) {
+                    put("battery_percent", point.batteryPercent)
+                } else {
+                    putNull("battery_percent")
+                }
+                put("measured_at_ms", point.measuredAtMs)
             }
-            put("measured_at_ms", point.measuredAtMs)
-        }
-        db.insert(TABLE_BUFFER, null, values)
+            db.insert(TABLE_BUFFER, null, values)
 
-        // Cap buffer to 2000 samples to bound watch flash memory usage
-        db.execSQL(
-            """
-            DELETE FROM $TABLE_BUFFER
-            WHERE id NOT IN (
-                SELECT id FROM $TABLE_BUFFER ORDER BY measured_at_ms DESC LIMIT 2000
-            )
-            """.trimIndent()
-        )
+            // Periodically trim excess rows (every 50 inserts) instead of sorting the full table on every sample
+            insertsSinceTrim++
+            if (insertsSinceTrim >= TRIM_BATCH_INTERVAL) {
+                insertsSinceTrim = 0
+                db.execSQL(
+                    """
+                    DELETE FROM $TABLE_BUFFER
+                    WHERE id <= (
+                        SELECT id FROM $TABLE_BUFFER
+                        ORDER BY id DESC
+                        LIMIT 1 OFFSET $MAX_BUFFERED_SAMPLES
+                    )
+                    """.trimIndent()
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return countPendingLocked(db)
     }
 
     @Synchronized
@@ -82,16 +107,18 @@ class TelemetryBufferDatabase(context: Context) :
     }
 
     @Synchronized
-    fun deleteByIds(ids: List<Long>) {
-        if (ids.isEmpty()) return
+    fun deleteByIds(ids: List<Long>): Int {
+        if (ids.isEmpty()) return countPending()
         val db = writableDatabase
         val idList = ids.joinToString(",")
         db.execSQL("DELETE FROM $TABLE_BUFFER WHERE id IN ($idList)")
+        return countPendingLocked(db)
     }
 
     @Synchronized
-    fun countPending(): Int {
-        val db = readableDatabase
+    fun countPending(): Int = countPendingLocked(readableDatabase)
+
+    private fun countPendingLocked(db: SQLiteDatabase): Int {
         db.rawQuery("SELECT COUNT(*) FROM $TABLE_BUFFER", null).use { cursor ->
             if (cursor.moveToFirst()) {
                 return cursor.getInt(0)
@@ -102,7 +129,10 @@ class TelemetryBufferDatabase(context: Context) :
 
     companion object {
         private const val DB_NAME = "pawsitive_telemetry_buffer.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
         private const val TABLE_BUFFER = "telemetry_buffer"
+        private const val IDX_MEASURED_AT = "idx_telemetry_buffer_measured_at"
+        private const val MAX_BUFFERED_SAMPLES = 2000
+        private const val TRIM_BATCH_INTERVAL = 50
     }
 }

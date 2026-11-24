@@ -8,6 +8,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -22,6 +25,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import party.enzomtp.pawsitive.watch.data.local.TelemetryBufferDatabase
 import party.enzomtp.pawsitive.watch.data.local.WatchPreferences
 import party.enzomtp.pawsitive.watch.data.remote.TelemetryNetworkClient
@@ -30,15 +35,16 @@ import party.enzomtp.pawsitive.watch.model.TelemetryPoint
 import party.enzomtp.pawsitive.watch.sensor.BatteryMonitor
 import party.enzomtp.pawsitive.watch.sensor.HeartRateSensorManager
 import party.enzomtp.pawsitive.watch.ui.MainActivity
+import kotlin.math.max
 
 /**
- * Sticky Wear OS Foreground Service (`foregroundServiceType="health"`) that:
- * 1. Holds a partial wake lock for uninterrupted background heart-rate acquisition on Wear OS Smartwatch.
- * 2. Listens to `HeartRateSensorManager` and `BatteryMonitor`.
- * 3. Throttles & dispatches measurements according to the user's selected `SamplingFrequency`
- *    (Realtime / 1s over WebSocket; 2s..60s over HTTP POST).
- * 4. Queues unsent readings in `TelemetryBufferDatabase` during network drops and flushes them
- *    in chronological batches upon reconnect.
+ * Battery-optimized Wear OS Foreground Service (`foregroundServiceType="health"`) that:
+ * 1. Holds a continuous WakeLock ONLY for Realtime/1s streaming; in interval modes (>= 5s)
+ *    uses sensor hardware FIFO batching + short timed WakeLocks strictly during flush I/O.
+ * 2. Gates reconnects & flushes on `ConnectivityManager.NetworkCallback` with exponential backoff
+ *    and off-wrist auto-pause.
+ * 3. Buffers unsent samples in WAL-backed SQLite without conflating drops and drains queued
+ *    samples over the active WebSocket (or REST fallback) under a `Mutex`.
  */
 class HealthTelemetryForegroundService : Service() {
 
@@ -49,13 +55,15 @@ class HealthTelemetryForegroundService : Service() {
     private lateinit var networkClient: TelemetryNetworkClient
     private lateinit var batteryMonitor: BatteryMonitor
     private lateinit var hrSensorManager: HeartRateSensorManager
+    private var connectivityManager: ConnectivityManager? = null
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var tickerJob: Job? = null
     private var dispatchJob: Job? = null
 
     private val dispatchLock = Any()
-    private val sampleChannel = Channel<TelemetryPoint>(capacity = Channel.CONFLATED)
+    private val flushMutex = Mutex()
+    private val sampleChannel = Channel<TelemetryPoint>(capacity = 64)
 
     @Volatile
     private var lastDispatchedMs: Long = 0L
@@ -66,24 +74,63 @@ class HealthTelemetryForegroundService : Service() {
     @Volatile
     private var isInForeground: Boolean = false
 
+    @Volatile
+    private var isNetworkAvailable: Boolean = true
+
+    @Volatile
+    private var isOffBody: Boolean = false
+
+    @Volatile
+    private var cachedFreq: SamplingFrequency = SamplingFrequency.ONE_SECOND
+
+    private var networkCallbackRegistered: Boolean = false
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            isNetworkAvailable = true
+            networkClient.resetBackoff()
+            if (TelemetryRuntimeState.isRunning.value) {
+                serviceScope.launch {
+                    val serverUrl = prefs.serverUrl.value
+                    val token = prefs.apiToken.value
+                    if (token.isNotBlank() && serverUrl.isNotBlank()) {
+                        if (cachedFreq.useWebSocket) {
+                            connectWsIfNeeded(serverUrl, token, forceReconnect = true)
+                        }
+                        flushOfflineBuffer(serverUrl, token)
+                    }
+                }
+            }
+        }
+
+        override fun onLost(network: Network) {
+            isNetworkAvailable = checkActiveNetwork()
+            if (!isNetworkAvailable) {
+                TelemetryRuntimeState.updateConnectionState(TransportConnectionState.BUFFERING_OFFLINE)
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         prefs = WatchPreferences(this)
         bufferDb = TelemetryBufferDatabase(this)
         networkClient = TelemetryNetworkClient()
         batteryMonitor = BatteryMonitor(this)
-        hrSensorManager = HeartRateSensorManager(this) { sampledBpm ->
-            onNewHeartRateSample(sampledBpm)
-        }
+        connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        hrSensorManager = HeartRateSensorManager(
+            context = this,
+            onHeartRateSampled = { sampledBpm -> onNewHeartRateSample(sampledBpm) },
+            onOffBodyChanged = { offBody ->
+                isOffBody = offBody
+                TelemetryRuntimeState.updateOffBody(offBody)
+            },
+        )
         createNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
-            // System attempted to recreate a killed sticky service in the background.
-            // On Android 12+ (API 31+), calling startForeground() here is often blocked by OS
-            // restrictions (ForegroundServiceStartNotAllowedException). Attempt safely and stop
-            // gracefully if disallowed instead of crashing the process.
             val started = startTelemetryService()
             return if (started) START_STICKY else START_NOT_STICKY
         }
@@ -97,8 +144,11 @@ class HealthTelemetryForegroundService : Service() {
                 val freqId = intent.getStringExtra(EXTRA_FREQUENCY_ID)
                 val freq = SamplingFrequency.fromId(freqId)
                 prefs.setSamplingFrequency(freq)
+                cachedFreq = freq
                 TelemetryRuntimeState.updateFrequency(freq)
                 if (TelemetryRuntimeState.isRunning.value && isInForeground) {
+                    applyWakeLockPolicy(freq)
+                    hrSensorManager.reconfigureLatency(freq.intervalMs)
                     reconfigureTransportForFrequency(freq)
                     updateNotification(force = true)
                     return START_STICKY
@@ -117,8 +167,8 @@ class HealthTelemetryForegroundService : Service() {
 
     private fun startTelemetryService(): Boolean {
         val initialFreq = prefs.getSamplingFrequency()
+        cachedFreq = initialFreq
         TelemetryRuntimeState.updateFrequency(initialFreq)
-        TelemetryRuntimeState.updateBufferedCount(bufferDb.countPending())
 
         val notification = buildNotification()
         try {
@@ -135,8 +185,6 @@ class HealthTelemetryForegroundService : Service() {
             isInForeground = true
             lastNotificationUpdateMs = System.currentTimeMillis()
         } catch (_: Exception) {
-            // Guards against ForegroundServiceStartNotAllowedException (API 31+) and
-            // SecurityException (missing BODY_SENSORS / ACTIVITY_RECOGNITION on API 34+).
             isInForeground = false
             TelemetryRuntimeState.setRunning(false)
             stopSelf()
@@ -144,15 +192,19 @@ class HealthTelemetryForegroundService : Service() {
         }
 
         TelemetryRuntimeState.setRunning(true)
-        acquireWakeLock()
+        isNetworkAvailable = checkActiveNetwork()
+        registerNetworkCallback()
+        applyWakeLockPolicy(initialFreq)
         batteryMonitor.start()
-        TelemetryRuntimeState.updateBattery(batteryMonitor.readImmediateBatteryPercent())
+        TelemetryRuntimeState.updateBattery(batteryMonitor.batteryPercent.value)
+
+        // Move initial SQLite count off the main thread
+        serviceScope.launch(Dispatchers.IO) {
+            TelemetryRuntimeState.updateBufferedCount(bufferDb.countPending())
+        }
 
         reconfigureTransportForFrequency(initialFreq)
-
-        serviceScope.launch {
-            hrSensorManager.start()
-        }
+        hrSensorManager.start(maxReportLatencyMs = initialFreq.intervalMs)
 
         if (dispatchJob?.isActive != true) {
             dispatchJob = serviceScope.launch {
@@ -168,28 +220,70 @@ class HealthTelemetryForegroundService : Service() {
         return true
     }
 
-    private fun reconfigureTransportForFrequency(freq: SamplingFrequency) {
-        val serverUrl = prefs.getServerUrl()
-        val token = prefs.getApiToken()
-        if (freq.useWebSocket && token.isNotBlank()) {
-            networkClient.connectWebSocket(serverUrl, token) { connected ->
-                TelemetryRuntimeState.updateConnectionState(
-                    if (connected) TransportConnectionState.LIVE_WS
-                    else TransportConnectionState.BUFFERING_OFFLINE
-                )
+    private fun checkActiveNetwork(): Boolean {
+        val cm = connectivityManager ?: return true
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun registerNetworkCallback() {
+        if (networkCallbackRegistered) return
+        try {
+            connectivityManager?.registerDefaultNetworkCallback(networkCallback)
+            networkCallbackRegistered = true
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        if (!networkCallbackRegistered) return
+        try {
+            connectivityManager?.unregisterNetworkCallback(networkCallback)
+        } catch (_: Exception) {
+        }
+        networkCallbackRegistered = false
+    }
+
+    private fun connectWsIfNeeded(
+        serverUrl: String,
+        token: String,
+        forceReconnect: Boolean = false,
+    ) {
+        if (!isNetworkAvailable) return
+        networkClient.connectWebSocket(serverUrl, token, forceReconnect = forceReconnect) { connected ->
+            TelemetryRuntimeState.updateConnectionState(
+                if (connected) TransportConnectionState.LIVE_WS
+                else TransportConnectionState.BUFFERING_OFFLINE
+            )
+            if (connected) {
+                serviceScope.launch {
+                    flushOfflineBuffer(serverUrl, token)
+                }
             }
+        }
+    }
+
+    private fun reconfigureTransportForFrequency(freq: SamplingFrequency) {
+        val serverUrl = prefs.serverUrl.value
+        val token = prefs.apiToken.value
+        if (freq.useWebSocket && token.isNotBlank() && isNetworkAvailable) {
+            connectWsIfNeeded(serverUrl, token)
         } else {
             networkClient.disconnectWebSocket()
         }
     }
 
     private fun onNewHeartRateSample(bpm: Int) {
+        if (isOffBody) return
         TelemetryRuntimeState.updateBpm(bpm)
-        val battery = batteryMonitor.batteryPercent.value ?: batteryMonitor.readImmediateBatteryPercent()
-        TelemetryRuntimeState.updateBattery(battery)
+        val battery = batteryMonitor.batteryPercent.value
+        if (battery != null) {
+            TelemetryRuntimeState.updateBattery(battery)
+        }
 
         val now = System.currentTimeMillis()
-        val freq = prefs.getSamplingFrequency()
+        val freq = cachedFreq
 
         val shouldSend = synchronized(dispatchLock) {
             if (!shouldDispatchSample(now, lastDispatchedMs, freq)) {
@@ -206,111 +300,134 @@ class HealthTelemetryForegroundService : Service() {
             batteryPercent = battery,
             measuredAtMs = now,
         )
-        sampleChannel.trySend(point)
+        if (!sampleChannel.trySend(point).isSuccess) {
+            // Channel saturated during a prolonged stall -> persist directly to SQLite on IO
+            serviceScope.launch(Dispatchers.IO) {
+                val count = bufferDb.enqueue(point)
+                TelemetryRuntimeState.updateBufferedCount(count)
+            }
+        }
     }
 
     private suspend fun runSampleDispatchLoop() {
         for (point in sampleChannel) {
             if (!TelemetryRuntimeState.isRunning.value) continue
-            val freq = prefs.getSamplingFrequency()
-            dispatchOrBuffer(point, freq)
+            dispatchOrBuffer(point, cachedFreq)
             updateNotification(force = false)
         }
     }
 
     private suspend fun dispatchOrBuffer(point: TelemetryPoint, freq: SamplingFrequency) {
-        val serverUrl = prefs.getServerUrl()
-        val token = prefs.getApiToken()
-        if (token.isBlank() || serverUrl.isBlank()) {
-            bufferDb.enqueue(point)
-            TelemetryRuntimeState.updateBufferedCount(bufferDb.countPending())
+        val serverUrl = prefs.serverUrl.value
+        val token = prefs.apiToken.value
+        if (token.isBlank() || serverUrl.isBlank() || !isNetworkAvailable) {
+            val count = bufferDb.enqueue(point)
+            TelemetryRuntimeState.updateBufferedCount(count)
             TelemetryRuntimeState.updateConnectionState(TransportConnectionState.BUFFERING_OFFLINE)
             return
         }
 
-        if (freq.useWebSocket) {
-            if (!networkClient.isWebSocketOpen && !networkClient.isWebSocketConnecting) {
-                networkClient.connectWebSocket(serverUrl, token) { connected ->
-                    TelemetryRuntimeState.updateConnectionState(
-                        if (connected) TransportConnectionState.LIVE_WS
-                        else TransportConnectionState.BUFFERING_OFFLINE
-                    )
+        // For interval modes (>= 5s), hold a brief timed WakeLock strictly around network I/O
+        val briefWakeLock = if (!freq.useWebSocket) acquireTimedWakeLock(10_000L) else null
+        try {
+            if (freq.useWebSocket) {
+                if (!networkClient.isWebSocketOpen && !networkClient.isWebSocketConnecting) {
+                    connectWsIfNeeded(serverUrl, token)
+                }
+                if (networkClient.isWebSocketOpen && networkClient.sendWebSocketFrame(point)) {
+                    TelemetryRuntimeState.markSent(point.measuredAtMs)
+                    TelemetryRuntimeState.updateConnectionState(TransportConnectionState.LIVE_WS)
+                    return
+                }
+                // Avoid blocking 15s REST calls while WS handshake is already in progress
+                if (networkClient.isWebSocketConnecting) {
+                    val count = bufferDb.enqueue(point)
+                    TelemetryRuntimeState.updateBufferedCount(count)
+                    TelemetryRuntimeState.updateConnectionState(TransportConnectionState.BUFFERING_OFFLINE)
+                    return
                 }
             }
-            val sentWs = networkClient.sendWebSocketFrame(point)
-            if (sentWs) {
-                TelemetryRuntimeState.markSent(point.measuredAtMs)
-                TelemetryRuntimeState.updateConnectionState(TransportConnectionState.LIVE_WS)
-                return
-            }
-        }
 
-        // Fallback or interval mode via HTTP POST
-        val sentRest = networkClient.postRestTelemetry(serverUrl, token, point)
-        if (sentRest) {
-            TelemetryRuntimeState.markSent(point.measuredAtMs)
-            TelemetryRuntimeState.updateConnectionState(
-                if (freq.useWebSocket && networkClient.isWebSocketOpen) TransportConnectionState.LIVE_WS
-                else TransportConnectionState.LIVE_REST
-            )
-            flushOfflineBuffer(serverUrl, token)
-        } else {
-            bufferDb.enqueue(point)
-            TelemetryRuntimeState.updateBufferedCount(bufferDb.countPending())
-            TelemetryRuntimeState.updateConnectionState(TransportConnectionState.BUFFERING_OFFLINE)
+            // Interval mode or WS-down REST fallback
+            val sentRest = networkClient.postRestTelemetry(serverUrl, token, point)
+            if (sentRest) {
+                TelemetryRuntimeState.markSent(point.measuredAtMs)
+                TelemetryRuntimeState.updateConnectionState(
+                    if (freq.useWebSocket && networkClient.isWebSocketOpen) TransportConnectionState.LIVE_WS
+                    else TransportConnectionState.LIVE_REST
+                )
+                flushOfflineBuffer(serverUrl, token)
+            } else {
+                val count = bufferDb.enqueue(point)
+                TelemetryRuntimeState.updateBufferedCount(count)
+                TelemetryRuntimeState.updateConnectionState(TransportConnectionState.BUFFERING_OFFLINE)
+            }
+        } finally {
+            try {
+                if (briefWakeLock?.isHeld == true) briefWakeLock.release()
+            } catch (_: Exception) {
+            }
         }
     }
 
     private suspend fun runPeriodicMaintenanceLoop() {
         while (serviceScope.isActive && TelemetryRuntimeState.isRunning.value) {
-            val bat = batteryMonitor.readImmediateBatteryPercent()
+            val sleepMs = max(15_000L, cachedFreq.intervalMs)
+            delay(sleepMs)
+            if (!TelemetryRuntimeState.isRunning.value) break
+
+            val bat = batteryMonitor.batteryPercent.value
             if (bat != null) {
                 TelemetryRuntimeState.updateBattery(bat)
             }
 
-            val serverUrl = prefs.getServerUrl()
-            val token = prefs.getApiToken()
+            if (!isNetworkAvailable || isOffBody) continue
+
+            val serverUrl = prefs.serverUrl.value
+            val token = prefs.apiToken.value
             if (token.isNotBlank() && serverUrl.isNotBlank()) {
-                val freq = prefs.getSamplingFrequency()
-                if (freq.useWebSocket && !networkClient.isWebSocketOpen && !networkClient.isWebSocketConnecting) {
-                    networkClient.connectWebSocket(serverUrl, token) { connected ->
-                        TelemetryRuntimeState.updateConnectionState(
-                            if (connected) TransportConnectionState.LIVE_WS
-                            else TransportConnectionState.BUFFERING_OFFLINE
-                        )
-                    }
+                if (cachedFreq.useWebSocket && !networkClient.isWebSocketOpen && !networkClient.isWebSocketConnecting) {
+                    connectWsIfNeeded(serverUrl, token)
                 }
                 flushOfflineBuffer(serverUrl, token)
             }
-
-            delay(5_000L)
         }
     }
 
     private suspend fun flushOfflineBuffer(serverUrl: String, token: String) {
-        val pending = bufferDb.peekOldest(25)
-        if (pending.isEmpty()) {
-            TelemetryRuntimeState.updateBufferedCount(0)
-            return
-        }
-        val sentIds = mutableListOf<Long>()
-        for (item in pending) {
-            val ok = networkClient.postRestTelemetry(serverUrl, token, item)
-            if (ok) {
-                sentIds.add(item.id)
-            } else {
-                break
+        if (!isNetworkAvailable) return
+        flushMutex.withLock {
+            val pending = bufferDb.peekOldest(50)
+            if (pending.isEmpty()) {
+                TelemetryRuntimeState.updateBufferedCount(0)
+                return
             }
-        }
-        if (sentIds.isNotEmpty()) {
-            bufferDb.deleteByIds(sentIds)
-            TelemetryRuntimeState.updateBufferedCount(bufferDb.countPending())
+
+            val sentIds = mutableListOf<Long>()
+            val useWsDrain = networkClient.isWebSocketOpen
+            for (item in pending) {
+                val ok = if (useWsDrain && networkClient.isWebSocketOpen) {
+                    networkClient.sendWebSocketFrame(item)
+                } else {
+                    networkClient.postRestTelemetry(serverUrl, token, item)
+                }
+                if (ok) {
+                    sentIds.add(item.id)
+                } else {
+                    break
+                }
+            }
+            if (sentIds.isNotEmpty()) {
+                val remaining = bufferDb.deleteByIds(sentIds)
+                TelemetryRuntimeState.updateBufferedCount(remaining)
+            }
         }
     }
 
     private fun stopTelemetryService() {
         isInForeground = false
         TelemetryRuntimeState.setRunning(false)
+        unregisterNetworkCallback()
         tickerJob?.cancel()
         dispatchJob?.cancel()
         networkClient.disconnectWebSocket()
@@ -324,7 +441,16 @@ class HealthTelemetryForegroundService : Service() {
         stopSelf()
     }
 
-    private fun acquireWakeLock() {
+    private fun applyWakeLockPolicy(freq: SamplingFrequency) {
+        if (freq.useWebSocket) {
+            acquireContinuousWakeLock()
+        } else {
+            // Allow Wear OS SoC deep sleep between interval batches
+            releaseWakeLock()
+        }
+    }
+
+    private fun acquireContinuousWakeLock() {
         if (wakeLock?.isHeld == true) return
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
         wakeLock = pm.newWakeLock(
@@ -332,7 +458,23 @@ class HealthTelemetryForegroundService : Service() {
             "PawsitiveWatch::HealthTelemetryWakeLock"
         ).apply {
             setReferenceCounted(false)
-            acquire()
+            // Safety cap (4h) renewed if needed; released immediately on stop or mode switch
+            acquire(4 * 60 * 60 * 1000L)
+        }
+    }
+
+    private fun acquireTimedWakeLock(timeoutMs: Long): PowerManager.WakeLock? {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return null
+        return try {
+            pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "PawsitiveWatch::FlushWakeLock"
+            ).apply {
+                setReferenceCounted(false)
+                acquire(timeoutMs)
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -364,7 +506,11 @@ class HealthTelemetryForegroundService : Service() {
         val bat = TelemetryRuntimeState.batteryPercent.value
         val freq = TelemetryRuntimeState.frequency.value
 
-        val bpmText = if (bpm != null && bpm > 0) "$bpm BPM" else "Acquiring HR..."
+        val bpmText = when {
+            isOffBody -> "Off wrist"
+            bpm != null && bpm > 0 -> "$bpm BPM"
+            else -> "Acquiring HR..."
+        }
         val batText = if (bat != null) " • $bat%" else ""
         val contentText = "$bpmText$batText (${freq.label})"
 
@@ -406,11 +552,16 @@ class HealthTelemetryForegroundService : Service() {
     override fun onDestroy() {
         isInForeground = false
         TelemetryRuntimeState.setRunning(false)
+        unregisterNetworkCallback()
         sampleChannel.close()
         hrSensorManager.stopSync()
         releaseWakeLock()
         batteryMonitor.stop()
         networkClient.disconnectWebSocket()
+        try {
+            bufferDb.close()
+        } catch (_: Exception) {
+        }
         serviceScope.cancel()
         super.onDestroy()
     }

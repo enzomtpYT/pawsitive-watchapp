@@ -11,25 +11,28 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import party.enzomtp.pawsitive.watch.model.TelemetryPoint
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.concurrent.TimeUnit
+import kotlin.math.min
 
 /**
  * Dual-transport client (OkHttp WebSocket + REST HTTP POST) adhering strictly to the Pawsitive
  * telemetry wire specification:
  * - WebSocket: `ws(s)://<host>/api/v1/data/real_time?access_token=<token>`
  * - HTTP REST: `POST <host>/api/v1/data`
- * - Token Validation: `GET <host>/api/v1/token/validate`
  * - Pairing Handshake: `POST <host>/api/v1/watch/pair/init` & `GET <host>/api/v1/watch/pair/poll/{code}`
  */
 class TelemetryNetworkClient(
-    private val httpClient: OkHttpClient = defaultOkHttpClient(),
+    private val httpClient: OkHttpClient = sharedOkHttpClient,
 ) {
 
     private val wsLock = Any()
     private var activeWebSocket: WebSocket? = null
     private var activeWsUrl: String? = null
     private var lastConnectAttemptMs: Long = 0L
+    private var consecutiveFailures: Int = 0
 
     @Volatile
     var isWebSocketOpen: Boolean = false
@@ -38,6 +41,13 @@ class TelemetryNetworkClient(
     @Volatile
     var isWebSocketConnecting: Boolean = false
         private set
+
+    fun resetBackoff() {
+        synchronized(wsLock) {
+            consecutiveFailures = 0
+            lastConnectAttemptMs = 0L
+        }
+    }
 
     fun connectWebSocket(
         serverBaseUrl: String,
@@ -52,7 +62,8 @@ class TelemetryNetworkClient(
                 return
             }
             val now = System.currentTimeMillis()
-            if (!forceReconnect && (now - lastConnectAttemptMs) < MIN_RECONNECT_INTERVAL_MS) {
+            val backoffMs = computeBackoffMs(consecutiveFailures)
+            if (!forceReconnect && (now - lastConnectAttemptMs) < backoffMs) {
                 return
             }
             lastConnectAttemptMs = now
@@ -74,6 +85,7 @@ class TelemetryNetworkClient(
                             if (webSocket !== activeWebSocket) return
                             isWebSocketConnecting = false
                             isWebSocketOpen = true
+                            consecutiveFailures = 0
                             true
                         }
                         if (isCurrent) {
@@ -100,6 +112,7 @@ class TelemetryNetworkClient(
                             isWebSocketConnecting = false
                             isWebSocketOpen = false
                             activeWebSocket = null
+                            consecutiveFailures = min(consecutiveFailures + 1, 6)
                             true
                         }
                         if (isCurrent) {
@@ -114,6 +127,7 @@ class TelemetryNetworkClient(
     fun disconnectWebSocket() {
         synchronized(wsLock) {
             closeActiveSocketLocked()
+            consecutiveFailures = 0
         }
     }
 
@@ -161,29 +175,7 @@ class TelemetryNetworkClient(
         val request = Request.Builder()
             .url(endpoint)
             .header("Authorization", "Bearer $apiToken")
-            .header("Content-Type", "application/json")
             .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
-            .build()
-
-        try {
-            httpClient.newCall(request).execute().use { response ->
-                response.isSuccessful
-            }
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    suspend fun validateToken(
-        serverBaseUrl: String,
-        apiToken: String,
-    ): Boolean = withContext(Dispatchers.IO) {
-        if (apiToken.isBlank() || serverBaseUrl.isBlank()) return@withContext false
-        val endpoint = "${serverBaseUrl.trimEnd('/')}/api/v1/token/validate"
-        val request = Request.Builder()
-            .url(endpoint)
-            .header("Authorization", "Bearer $apiToken")
-            .get()
             .build()
 
         try {
@@ -265,13 +257,23 @@ class TelemetryNetworkClient(
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val MIN_RECONNECT_INTERVAL_MS = 3_000L
+        private const val MAX_RECONNECT_INTERVAL_MS = 60_000L
+
+        /** Application-wide OkHttpClient shared across Activity and Foreground Service. */
+        val sharedOkHttpClient: OkHttpClient by lazy { defaultOkHttpClient() }
+
+        fun computeBackoffMs(failures: Int): Long {
+            if (failures <= 0) return MIN_RECONNECT_INTERVAL_MS
+            val shifted = MIN_RECONNECT_INTERVAL_MS shl min(failures, 5)
+            return min(shifted, MAX_RECONNECT_INTERVAL_MS)
+        }
 
         fun defaultOkHttpClient(): OkHttpClient {
             return OkHttpClient.Builder()
                 .connectTimeout(10, TimeUnit.SECONDS)
                 .readTimeout(15, TimeUnit.SECONDS)
                 .writeTimeout(10, TimeUnit.SECONDS)
-                .pingInterval(20, TimeUnit.SECONDS)
+                .pingInterval(45, TimeUnit.SECONDS)
                 .build()
         }
 
@@ -286,36 +288,37 @@ class TelemetryNetworkClient(
                     clean
                 else -> "wss://$clean"
             }
-            return "$wsBase/api/v1/data/real_time?access_token=$apiToken"
+            val encodedToken = URLEncoder.encode(apiToken.trim(), StandardCharsets.UTF_8.name())
+            return "$wsBase/api/v1/data/real_time?access_token=$encodedToken"
         }
 
         fun buildWebSocketFrameJson(point: TelemetryPoint): String {
-            val dataObj = JSONObject().apply {
-                put("heart_rate", point.heartRate)
-                if (point.batteryPercent != null) {
-                    put("battery", point.batteryPercent)
-                }
+            val sb = StringBuilder(96)
+            sb.append("{\"type\":\"heart_rate\",\"data\":{\"heart_rate\":")
+            sb.append(point.heartRate)
+            if (point.batteryPercent != null) {
+                sb.append(",\"battery\":")
+                sb.append(point.batteryPercent)
             }
-            val root = JSONObject().apply {
-                put("type", "heart_rate")
-                put("data", dataObj)
-                put("measured_at", Instant.ofEpochMilli(point.measuredAtMs).toString())
-            }
-            return root.toString()
+            sb.append("},\"measured_at\":\"")
+            sb.append(Instant.ofEpochMilli(point.measuredAtMs).toString())
+            sb.append("\"}")
+            return sb.toString()
         }
 
         fun buildRestPayloadJson(point: TelemetryPoint): String {
-            val dataObj = JSONObject().apply {
-                put("heart_rate", point.heartRate)
-                if (point.batteryPercent != null) {
-                    put("battery_level", JSONObject().put("percent", point.batteryPercent))
-                }
+            val sb = StringBuilder(96)
+            sb.append("{\"measured_at\":")
+            sb.append(point.measuredAtMs)
+            sb.append(",\"data\":{\"heart_rate\":")
+            sb.append(point.heartRate)
+            if (point.batteryPercent != null) {
+                sb.append(",\"battery_level\":{\"percent\":")
+                sb.append(point.batteryPercent)
+                sb.append('}')
             }
-            val root = JSONObject().apply {
-                put("measured_at", point.measuredAtMs)
-                put("data", dataObj)
-            }
-            return root.toString()
+            sb.append("}}")
+            return sb.toString()
         }
     }
 }

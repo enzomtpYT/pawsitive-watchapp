@@ -27,12 +27,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.wear.ambient.AmbientLifecycleObserver
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -78,6 +79,22 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var prefs: WatchPreferences
     private val networkClient = TelemetryNetworkClient()
+    private val isAmbientState = mutableStateOf(false)
+    private var ambientObserver: AmbientLifecycleObserver? = null
+
+    private val ambientCallback = object : AmbientLifecycleObserver.AmbientLifecycleCallback {
+        override fun onEnterAmbient(ambientDetails: AmbientLifecycleObserver.AmbientDetails) {
+            isAmbientState.value = true
+        }
+
+        override fun onExitAmbient() {
+            isAmbientState.value = false
+        }
+
+        override fun onUpdateAmbient() {
+            // Re-reads latest BPM snapshot on ambient minute tick
+        }
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -108,11 +125,16 @@ class MainActivity : ComponentActivity() {
         TelemetryRuntimeState.updateFrequency(prefs.getSamplingFrequency())
         TelemetryRuntimeState.updateBattery(BatteryMonitor(this).readImmediateBatteryPercent())
 
+        ambientObserver = AmbientLifecycleObserver(this, ambientCallback).also {
+            lifecycle.addObserver(it)
+        }
+
         setContent {
             MaterialTheme {
                 WatchRootApp(
                     prefs = prefs,
                     networkClient = networkClient,
+                    isAmbient = isAmbientState.value,
                     onStartRequested = { requestPermissionsAndStart() },
                     onStopRequested = { stopTelemetryForegroundService() },
                     onFrequencyChanged = { freq -> updateSamplingFrequency(freq) }
@@ -201,10 +223,16 @@ class MainActivity : ComponentActivity() {
 fun WatchRootApp(
     prefs: WatchPreferences,
     networkClient: TelemetryNetworkClient,
+    isAmbient: Boolean,
     onStartRequested: () -> Unit,
     onStopRequested: () -> Unit,
     onFrequencyChanged: (SamplingFrequency) -> Unit,
 ) {
+    if (isAmbient) {
+        AmbientDashboardScreen()
+        return
+    }
+
     var currentScreen by remember { mutableStateOf(WatchScreen.DASHBOARD) }
 
     BackHandler(enabled = currentScreen != WatchScreen.DASHBOARD) {
@@ -220,7 +248,7 @@ fun WatchRootApp(
             onOpenPairing = { currentScreen = WatchScreen.PAIRING },
         )
         WatchScreen.FREQUENCY_PICKER -> FrequencyPickerScreen(
-            selected = TelemetryRuntimeState.frequency.collectAsState().value,
+            selected = TelemetryRuntimeState.frequency.collectAsStateWithLifecycle().value,
             onSelect = { freq ->
                 onFrequencyChanged(freq)
                 currentScreen = WatchScreen.DASHBOARD
@@ -235,6 +263,107 @@ fun WatchRootApp(
     }
 }
 
+/**
+ * Low-bit, burn-in-safe Always-On Display (Ambient Mode) face:
+ * pure OLED black canvas, outline-only heart icon, dimmed tabular BPM readout, zero bright fills.
+ */
+@Composable
+private fun AmbientDashboardScreen() {
+    val bpm by TelemetryRuntimeState.currentBpm.collectAsStateWithLifecycle()
+    val isRunning by TelemetryRuntimeState.isRunning.collectAsStateWithLifecycle()
+    val isOffBody by TelemetryRuntimeState.isOffBody.collectAsStateWithLifecycle()
+    val hasReading = bpm != null && bpm!! > 0 && !isOffBody
+
+    Scaffold(
+        timeText = { TimeText() },
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(WatchColors.Background),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    HeartVectorIcon(
+                        tint = WatchColors.AmbientText,
+                        size = 18.dp,
+                        outlined = true,
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (hasReading) "$bpm" else "--",
+                        color = WatchColors.AmbientText,
+                        style = TextStyle(
+                            fontSize = 48.sp,
+                            fontWeight = FontWeight.Light,
+                            lineHeight = 48.sp,
+                            fontFeatureSettings = "tnum",
+                        ),
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = when {
+                        isOffBody -> "Off wrist"
+                        isRunning -> "bpm"
+                        else -> "Standby"
+                    },
+                    color = WatchColors.TextMuted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Normal,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BpmReadout(isRunning: Boolean) {
+    val bpm by TelemetryRuntimeState.currentBpm.collectAsStateWithLifecycle()
+    val isOffBody by TelemetryRuntimeState.isOffBody.collectAsStateWithLifecycle()
+    val hasReading = bpm != null && bpm!! > 0 && !isOffBody
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        HeartVectorIcon(
+            tint = if (isRunning && !isOffBody) WatchColors.HeartAccent else WatchColors.TextMuted,
+            size = 20.dp,
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Row(
+            verticalAlignment = Alignment.Bottom,
+        ) {
+            Text(
+                text = if (hasReading) "$bpm" else "--",
+                color = if (hasReading) WatchColors.TextPrimary else WatchColors.TextMuted,
+                style = TextStyle(
+                    fontSize = 52.sp,
+                    fontWeight = FontWeight.Medium,
+                    lineHeight = 52.sp,
+                    fontFeatureSettings = "tnum",
+                ),
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = "bpm",
+                color = WatchColors.TextMuted,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Normal,
+                modifier = Modifier.padding(bottom = 8.dp),
+            )
+        }
+    }
+}
+
 @Composable
 fun DashboardScreen(
     prefs: WatchPreferences,
@@ -243,19 +372,20 @@ fun DashboardScreen(
     onOpenFrequencyPicker: () -> Unit,
     onOpenPairing: () -> Unit,
 ) {
-    val isRunning by TelemetryRuntimeState.isRunning.collectAsState()
-    val bpm by TelemetryRuntimeState.currentBpm.collectAsState()
-    val battery by TelemetryRuntimeState.batteryPercent.collectAsState()
-    val freq by TelemetryRuntimeState.frequency.collectAsState()
-    val connState by TelemetryRuntimeState.connectionState.collectAsState()
-    val bufferedCount by TelemetryRuntimeState.bufferedCount.collectAsState()
-    val apiToken by prefs.apiToken.collectAsState()
+    val isRunning by TelemetryRuntimeState.isRunning.collectAsStateWithLifecycle()
+    val isOffBody by TelemetryRuntimeState.isOffBody.collectAsStateWithLifecycle()
+    val battery by TelemetryRuntimeState.batteryPercent.collectAsStateWithLifecycle()
+    val freq by TelemetryRuntimeState.frequency.collectAsStateWithLifecycle()
+    val connState by TelemetryRuntimeState.connectionState.collectAsStateWithLifecycle()
+    val bufferedCount by TelemetryRuntimeState.bufferedCount.collectAsStateWithLifecycle()
+    val apiToken by prefs.apiToken.collectAsStateWithLifecycle()
 
     val isPaired = apiToken.isNotBlank()
 
     val (statusText, dotColor) = when {
         !isPaired -> "Not paired" to WatchColors.WarningAmber
         !isRunning -> "Standby" to WatchColors.TextMuted
+        isOffBody -> "Off wrist" to WatchColors.TextMuted
         connState == TransportConnectionState.LIVE_WS -> "Live" to WatchColors.LiveGreen
         connState == TransportConnectionState.LIVE_REST -> "Live" to WatchColors.LiveGreen
         connState == TransportConnectionState.BUFFERING_OFFLINE -> "Queued ($bufferedCount)" to WatchColors.WarningAmber
@@ -318,41 +448,8 @@ fun DashboardScreen(
                     }
                 }
 
-                // Centerpiece heart-rate readout (baseline-aligned, tabular numerals, zero 60fps animation)
-                val currentBpm = bpm
-                val hasReading = currentBpm != null && currentBpm > 0
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    HeartVectorIcon(
-                        tint = if (isRunning) WatchColors.HeartAccent else WatchColors.TextMuted,
-                        size = 20.dp,
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Row(
-                        verticalAlignment = Alignment.Bottom,
-                    ) {
-                        Text(
-                            text = if (hasReading) "$currentBpm" else "--",
-                            color = if (hasReading) WatchColors.TextPrimary else WatchColors.TextMuted,
-                            style = TextStyle(
-                                fontSize = 52.sp,
-                                fontWeight = FontWeight.Medium,
-                                lineHeight = 52.sp,
-                                fontFeatureSettings = "tnum",
-                            ),
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = "bpm",
-                            color = WatchColors.TextMuted,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Normal,
-                            modifier = Modifier.padding(bottom = 8.dp),
-                        )
-                    }
-                }
+                // Centerpiece heart-rate readout isolated in its own composable to scope 1Hz recompositions
+                BpmReadout(isRunning = isRunning)
 
                 // Bottom ergonomic 3-button control dock (fits round bezel naturally)
                 Column(
@@ -547,8 +644,8 @@ fun PairingScreen(
 ) {
     val scope = rememberCoroutineScope()
     val listState = rememberScalingLazyListState()
-    val serverUrl by prefs.serverUrl.collectAsState()
-    val apiToken by prefs.apiToken.collectAsState()
+    val serverUrl by prefs.serverUrl.collectAsStateWithLifecycle()
+    val apiToken by prefs.apiToken.collectAsStateWithLifecycle()
 
     var pairCode by remember { mutableStateOf<String?>(null) }
     var statusMsg by remember {
@@ -565,7 +662,9 @@ fun PairingScreen(
     LaunchedEffect(pairCode, polling) {
         val code = pairCode
         if (code != null && polling) {
-            while (polling) {
+            var attempts = 0
+            while (polling && attempts < 240) {
+                attempts++
                 delay(2_500L)
                 val result = networkClient.pollPairingCode(prefs.getServerUrl(), code)
                 if (result.approved && !result.accessToken.isNullOrBlank()) {
@@ -581,6 +680,10 @@ fun PairingScreen(
                     statusMsg = "Code expired"
                     break
                 }
+            }
+            if (polling) {
+                polling = false
+                statusMsg = "Code timed out"
             }
         }
     }

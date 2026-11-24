@@ -39,11 +39,19 @@ object TelemetryRuntimeState {
     private val _lastSentAtMs = MutableStateFlow<Long?>(null)
     val lastSentAtMs: StateFlow<Long?> = _lastSentAtMs.asStateFlow()
 
+    private val _isOffBody = MutableStateFlow(false)
+    val isOffBody: StateFlow<Boolean> = _isOffBody.asStateFlow()
+
     fun setRunning(running: Boolean) {
         _isRunning.value = running
         if (!running) {
             _connectionState.value = TransportConnectionState.IDLE
+            _isOffBody.value = false
         }
+    }
+
+    fun updateOffBody(offBody: Boolean) {
+        _isOffBody.value = offBody
     }
 
     fun updateBpm(bpm: Int) {

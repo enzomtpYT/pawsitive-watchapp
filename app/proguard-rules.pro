@@ -3,10 +3,13 @@
 -dontwarn okhttp3.**
 -dontwarn okio.**
 
-# Protobuf Lite reflects on GeneratedMessageLite field names (e.g., name_, timeType_)
--keep class * extends com.google.protobuf.GeneratedMessageLite { *; }
+# Narrow Protobuf Lite rule: keep fields reflected by GeneratedMessageLite without retaining unused methods
+-keepclassmembers class * extends com.google.protobuf.GeneratedMessageLite {
+    <fields>;
+}
 
-# Android Health Services client IPC & proto models
--keep class androidx.health.services.client.proto.** { *; }
--keep class androidx.health.services.client.impl.** { *; }
--keep class androidx.health.services.client.data.** { *; }
+# Keep Health Services AIDL stubs & Parcelable creators used at runtime
+-keep class androidx.health.services.client.impl.ipc.** { *; }
+-keepclassmembers class androidx.health.services.client.data.** {
+    public static final android.os.Parcelable$Creator CREATOR;
+}
