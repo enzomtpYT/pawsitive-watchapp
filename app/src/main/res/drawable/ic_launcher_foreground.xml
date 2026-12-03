@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Heart silhouette centered within adaptive safe zone -->
+    <path
+        android:fillColor="#FF5C72"
+        android:pathData="M54,76C35,63.5 29,50 35.5,40.5C40.5,33.5 49.5,35.5 54,43C58.5,35.5 67.5,33.5 72.5,40.5C79,50 73,63.5 54,76Z" />
+    <!-- Crisp ECG pulse trace across the heart -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M35,54H45L49,45L54,62L59,50L62.5,54H73"
+        android:strokeWidth="3.2"
+        android:strokeColor="#FFF7F8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

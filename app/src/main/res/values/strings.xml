@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Pawsitive HR</string>
+    <string name="tile_telemetry_label">Pawsitive Heart Rate</string>
+    <string name="tile_telemetry_description">Live BPM, battery status, and 1-tap telemetry Start/Stop</string>
+    <string name="tile_quick_mood_label">Pawsitive Quick Mood</string>
+    <string name="tile_quick_mood_description">1-tap 5-level mood check-in synced to your phone</string>
+    <string name="complication_hr_label">Pawsitive BPM &amp; Mood</string>
 </resources>

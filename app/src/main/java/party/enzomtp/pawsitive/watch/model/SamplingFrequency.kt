@@ -32,4 +32,6 @@ data class TelemetryPoint(
     val heartRate: Int,
     val batteryPercent: Int?,
     val measuredAtMs: Long,
+    val rrIntervalsMs: List<Double>? = null,
+    val hrvRmssd: Double? = null,
 )

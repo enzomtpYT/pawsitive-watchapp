@@ -101,12 +101,23 @@ When operating in interval mode (`2s`..`60s`) or flushing offline queued reading
 
 ## 4. Building & Installing on Wear OS Smartwatch
 
+> **CRITICAL — Wear OS Data Layer Identity & Signing**:
+> `WatchApp` uses **`applicationId = "com.enzomtp.pawsitive"`** (matching the phone `App/`, while keeping Kotlin `namespace = "party.enzomtp.pawsitive.watch"`).
+> To enable Bluetooth Phone ↔ Watch sync (automatic server URL push, Auto-Pair, wrist Quick Mood E2EE relay, and offline telemetry relay), **`WatchApp` and `App` MUST be signed with the exact same keystore** (e.g., `~/.android/debug.keystore` for local builds, or the same production release keystore via `key.properties` / `PAWSITIVE_KEYSTORE_*` env vars).
+
 ```bash
-# Run unit tests and assemble debug APK
-./gradlew testDebugUnitTest assembleDebug
+# Run unit tests and lint
+./gradlew testDebugUnitTest lintDebug
+
+# Build signed release APK matching the Phone App keystore
+PAWSITIVE_KEYSTORE_PATH="$HOME/.android/debug.keystore" \
+PAWSITIVE_KEYSTORE_PASSWORD="android" \
+PAWSITIVE_KEY_ALIAS="androiddebugkey" \
+PAWSITIVE_KEY_PASSWORD="android" \
+./gradlew assembleRelease
 
 # Install over Wireless ADB to Wear OS Smartwatch
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/release/app-release.apk
 ```
 
 *Part of the [Pawsitive](https://github.com/enzomtpYT/pawsitive) open health ecosystem.*

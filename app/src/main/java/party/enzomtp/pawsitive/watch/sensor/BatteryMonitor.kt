@@ -21,6 +21,9 @@ class BatteryMonitor(context: Context) {
     private val _batteryPercent = MutableStateFlow<Int?>(readImmediateBatteryPercent())
     val batteryPercent: StateFlow<Int?> = _batteryPercent.asStateFlow()
 
+    private val _isCharging = MutableStateFlow(readImmediateCharging())
+    val isCharging: StateFlow<Boolean> = _isCharging.asStateFlow()
+
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent == null) return
@@ -28,6 +31,7 @@ class BatteryMonitor(context: Context) {
             if (pct != null) {
                 _batteryPercent.value = pct
             }
+            _isCharging.value = extractCharging(intent)
         }
     }
 
@@ -42,6 +46,7 @@ class BatteryMonitor(context: Context) {
         )
         if (sticky != null) {
             extractPercentage(sticky)?.let { _batteryPercent.value = it }
+            _isCharging.value = extractCharging(sticky)
         }
         registered = true
     }
@@ -68,6 +73,21 @@ class BatteryMonitor(context: Context) {
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun readImmediateCharging(): Boolean {
+        return try {
+            val sticky = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            sticky?.let { extractCharging(it) } ?: false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun extractCharging(intent: Intent): Boolean {
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        return status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL
     }
 
     private fun extractPercentage(intent: Intent): Int? {

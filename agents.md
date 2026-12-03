@@ -8,7 +8,11 @@
 ## 1. Project Identity & Architecture Mandate
 
 - **Project Name**: **Pawsitive WatchApp** (`pawsitive-watchapp`).
-- **Core Role**: Wearable companion client for the **Pawsitive** health ecosystem, sampling continuous biometrics (heart rate, RR intervals, SpO2, step count, and battery level) and streaming live telemetry to the self-hosted Pawsitive Backend or queuing samples offline.
+- **Core Role**: Wearable companion client for the **Pawsitive** health ecosystem, sampling continuous biometrics (heart rate, RR intervals/HRV, daily steps, and battery level), quick wrist mood logging, Wear OS Tiles/Complications, and streaming live telemetry to the self-hosted Pawsitive Backend or queuing samples offline.
+- **Wear OS Data Layer Identity & Signing Invariant (CRITICAL)**:
+  - `WatchApp`'s Android `applicationId` MUST remain **`com.enzomtp.pawsitive`** (matching `App/android/app/build.gradle.kts`!) while its Kotlin source `namespace` stays `party.enzomtp.pawsitive.watch`.
+  - Both `App/` and `WatchApp/` MUST be signed with the **exact same keystore** (local dev/install builds: `~/.android/debug.keystore`, alias `androiddebugkey`, pass `android`; production builds: identical release keystore configured via `key.properties` or `PAWSITIVE_KEYSTORE_*` env vars).
+  - Google Play Services Wear OS Data Layer (`DataClient` / `MessageClient`) strictly enforces identical `applicationId` AND signing certificate between phone and watch — if either differs, Bluetooth server-URL sync (`/pawsitive/config`, `/pawsitive/request_config`), wrist Quick Mood check-ins (`/pawsitive/mood_checkin`), and offline telemetry relay (`/pawsitive/telemetry_relay`) are silently dropped by Android.
 - **Submodule Coordination**: `WatchApp/` is an independent Git submodule wired to `https://github.com/enzomtpYT/pawsitive-watchapp`. Commit changes inside `WatchApp/` first with Conventional Commits before updating the parent monorepo pointer.
 
 ---
