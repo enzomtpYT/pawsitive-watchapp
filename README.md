@@ -6,6 +6,9 @@
 
 **Pawsitive WatchApp** is the standalone Wear OS companion client (optimized for Wear OS Smartwatch and Wear OS 4.0/5.0+) for the [Pawsitive](https://github.com/enzomtpYT/pawsitive) health ecosystem. It samples continuous biometrics (heart rate and battery level), lets users configure sampling intervals (`Realtime`, `1s`, `2s`, `5s`, `10s`, `30s`, `60s`), runs reliably in the background via a health foreground service, and streams live telemetry directly to the Pawsitive Backend or buffers samples offline.
 
+> [!WARNING]
+> **AI-Generated ("Vibecoded") Software:** This project has been heavily vibecoded with AI assistance. It has **not** undergone a formal security audit and may contain bugs, architectural flaws, or security vulnerabilities. Use at your own risk and review the code before relying on it in production or with sensitive data.
+
 ---
 
 ## 1. Key Capabilities
