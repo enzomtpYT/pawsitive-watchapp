@@ -1,19 +1,76 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
-    <!-- Heart silhouette centered within adaptive safe zone -->
-    <path
-        android:fillColor="#FF5C72"
-        android:pathData="M54,76C35,63.5 29,50 35.5,40.5C40.5,33.5 49.5,35.5 54,43C58.5,35.5 67.5,33.5 72.5,40.5C79,50 73,63.5 54,76Z" />
-    <!-- Crisp ECG pulse trace across the heart -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M35,54H45L49,45L54,62L59,50L62.5,54H73"
-        android:strokeWidth="3.2"
-        android:strokeColor="#FFF7F8"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round" />
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <!-- Adaptive icon safe zone scale (~0.64) + slight -8 deg tilt -->
+    <group
+        android:pivotX="256"
+        android:pivotY="256"
+        android:rotation="-8"
+        android:scaleX="0.64"
+        android:scaleY="0.64"
+        android:translateY="6">
+        <!-- Outer left toe -->
+        <group android:pivotX="148" android:pivotY="210" android:rotation="-22">
+            <path android:pathData="M148,165a35,45 0 1,0 0,90a35,45 0 1,0 0,-90z">
+                <aapt:attr name="android:fillColor">
+                    <gradient android:startX="0" android:startY="0" android:endX="512" android:endY="512" android:type="linear">
+                        <item android:color="#34D399" android:offset="0.0" />
+                        <item android:color="#14B8A6" android:offset="1.0" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+        </group>
+        <!-- Inner left toe -->
+        <group android:pivotX="216" android:pivotY="146" android:rotation="-8">
+            <path android:pathData="M216,100a35,46 0 1,0 0,92a35,46 0 1,0 0,-92z">
+                <aapt:attr name="android:fillColor">
+                    <gradient android:startX="0" android:startY="0" android:endX="512" android:endY="512" android:type="linear">
+                        <item android:color="#34D399" android:offset="0.0" />
+                        <item android:color="#14B8A6" android:offset="1.0" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+        </group>
+        <!-- Inner right toe -->
+        <group android:pivotX="296" android:pivotY="146" android:rotation="8">
+            <path android:pathData="M296,100a35,46 0 1,0 0,92a35,46 0 1,0 0,-92z">
+                <aapt:attr name="android:fillColor">
+                    <gradient android:startX="0" android:startY="0" android:endX="512" android:endY="512" android:type="linear">
+                        <item android:color="#34D399" android:offset="0.0" />
+                        <item android:color="#14B8A6" android:offset="1.0" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+        </group>
+        <!-- Outer right toe -->
+        <group android:pivotX="364" android:pivotY="210" android:rotation="22">
+            <path android:pathData="M364,165a35,45 0 1,0 0,90a35,45 0 1,0 0,-90z">
+                <aapt:attr name="android:fillColor">
+                    <gradient android:startX="0" android:startY="0" android:endX="512" android:endY="512" android:type="linear">
+                        <item android:color="#34D399" android:offset="0.0" />
+                        <item android:color="#14B8A6" android:offset="1.0" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+        </group>
+        <!-- Main pad -->
+        <path android:pathData="M256,226c-52,0 -104,48 -104,102 0,40 28,66 62,66 17,0 30,-8 42,-8s25,8 42,8c34,0 62,-26 62,-66 0,-54 -52,-102 -104,-102z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:startX="0" android:startY="0" android:endX="512" android:endY="512" android:type="linear">
+                    <item android:color="#34D399" android:offset="0.0" />
+                    <item android:color="#14B8A6" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <!-- Smile curve -->
+        <path
+            android:pathData="M216,318c11,19 24,27 40,27s29,-8 40,-27"
+            android:strokeColor="#131C2B"
+            android:strokeLineCap="round"
+            android:strokeWidth="17" />
+    </group>
 </vector>
